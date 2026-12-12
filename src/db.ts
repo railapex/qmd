@@ -114,6 +114,12 @@ function enableWal(db: Database, budgetMs: number): void {
  * index. Override with `QMD_SQLITE_BUSY_TIMEOUT` (value in milliseconds; `0`
  * restores the upstream fail-fast behaviour). See
  * https://bun.sh/docs/api/sqlite#busy-timeout.
+ *
+ * `QMD_SQLITE_MMAP_SIZE` (bytes) opts into memory-mapped reads, which lets
+ * sqlite-vec's full-table KNN scan read vector pages without copying them
+ * through the pager. SQLite caps the value at its compile-time
+ * `SQLITE_MAX_MMAP_SIZE`, and on Windows a mapped file cannot be shrunk by
+ * another process's VACUUM. See https://www.sqlite.org/mmap.html.
  */
 export function openDatabase(path: string): Database {
   const db = new _Database(path) as Database;
@@ -122,7 +128,25 @@ export function openDatabase(path: string): Database {
   const busyTimeoutMs = Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 120_000;
   db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
   enableWal(db, busyTimeoutMs);
+  const mmapSize = resolveMmapSize(process.env.QMD_SQLITE_MMAP_SIZE);
+  if (mmapSize !== undefined) db.exec(`PRAGMA mmap_size = ${mmapSize}`);
   return db;
+}
+
+let warnedMmapSize: string | undefined;
+
+/** Bytes to memory-map, or undefined to leave SQLite's default (off). */
+function resolveMmapSize(raw: string | undefined): number | undefined {
+  const normalized = raw?.trim() ?? "";
+  if (!normalized) return undefined;
+  const parsed = Number(normalized);
+  if (Number.isSafeInteger(parsed) && parsed >= 0) return parsed;
+  // Every connection resolves this, so warn once per value rather than per open.
+  if (warnedMmapSize !== raw) {
+    warnedMmapSize = raw;
+    process.stderr.write(`QMD Warning: invalid QMD_SQLITE_MMAP_SIZE="${raw}", leaving memory-mapped I/O off.\n`);
+  }
+  return undefined;
 }
 
 /**

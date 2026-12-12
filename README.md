@@ -1558,6 +1558,37 @@ llm_cache              -- Cached LLM responses (query expansion, rerank scores)
 | `QMD_LLAMA_GPU` | `auto` | Force llama.cpp GPU backend (`metal`, `vulkan`, `cuda`) or disable GPU with `false` |
 | `QMD_FORCE_CPU` | unset | Set to `1`/`true` to force CPU mode before any CUDA/Vulkan/Metal probing. Equivalent CLI flag: `--no-gpu`. |
 | `QMD_EMBED_PARALLELISM` | automatic | Override embedding/reranking context parallelism (1-8). Windows CUDA defaults to `1` because parallel CUDA contexts can crash with `ggml-cuda.cu:98`; use Vulkan or raise this only if your driver is stable. |
+| `QMD_SQLITE_MMAP_SIZE` | unset (off) | Bytes of each SQLite file that SQLite may memory-map (`PRAGMA mmap_size`). Speeds up vector search on large indexes; see [Memory-mapped reads](#memory-mapped-reads) for the size cap and a Windows caveat. |
+
+### Memory-mapped reads
+
+Each vector search scans every stored vector, and `qmd query` runs several
+scans. Without memory mapping, SQLite copies each page it reads through its
+page cache; with `QMD_SQLITE_MMAP_SIZE` set, it reads mapped pages in place.
+On a 2 GB index with 234k vectors (Windows 11, file in the OS cache), a scan
+of every vector took a median 1,150 ms without it and 325 ms with it under
+Node, and 986 ms and 306 ms under Bun.
+
+```sh
+export QMD_SQLITE_MMAP_SIZE=2147418112   # SQLite's usual cap, just under 2 GiB
+```
+
+- SQLite caps the value at its compile-time `SQLITE_MAX_MMAP_SIZE`, which
+  defaults to 2,147,418,112 bytes on Windows, Linux and macOS (the SQLite in
+  better-sqlite3 13.2 and in Bun 1.4 on Windows both use that default). A
+  larger value is capped without an error, and the part of an index file
+  beyond the cap is read as before. Only the mapped part gets faster: in the
+  index above, all but one of the vector pages lay beyond the first 1 GiB of
+  the file, so a 1 GiB map changed nothing.
+- On Windows, a file that another process has mapped cannot be truncated.
+  While the MCP server (or any qmd process with this setting) has the index
+  open, `qmd cleanup` still compacts the database and reads stay correct, but
+  the file keeps its size on disk. SQLite reuses that space as the index grows;
+  running `qmd cleanup` again while no other process has the index mapped
+  returns it to the disk.
+- Mapped pages count toward the process's memory use, as file cache the OS can
+  reclaim. SQLite describes the general trade-offs at
+  <https://www.sqlite.org/mmap.html>.
 
 ## How It Works
 
