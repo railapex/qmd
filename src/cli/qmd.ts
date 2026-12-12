@@ -274,7 +274,7 @@ function mcpDaemonPaths(): { cacheDir: string; pidPath: string; logPath: string 
 export function mcpDaemonSpawnArgs(selfPath: string, daemonArgs: string[], bun: boolean = isBun): string[] {
   if (!selfPath.endsWith(".ts") || bun) return [selfPath, ...daemonArgs];
   const tsxLoader = pathJoin(dirname(selfPath), "..", "..", "node_modules", "tsx", "dist", "esm", "index.mjs");
-  return ["--import", pathToFileURL(tsxLoader).href, selfPath, ...daemonArgs];
+  return ["--import", tsxLoader, selfPath, ...daemonArgs];
 }
 
 function setIndexName(name: string | null): void {
