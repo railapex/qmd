@@ -111,7 +111,7 @@ export function createCommandProcessor(spec: CommandProcessorSpec, options: { cw
       if (input.bytes.byteLength > PROCESSOR_INPUT_LIMIT) { reject(new ProcessorFailure("PROCESSOR_INPUT_LIMIT")); return; }
       if (signal.aborted) { reject(new ProcessorFailure("PROCESSOR_ABORTED")); return; }
       const child = spawn(normalized.command[0]!, normalized.command.slice(1), {
-        cwd, shell: false, detached: process.platform !== "win32",
+        cwd, shell: false, detached: process.platform !== "win32", windowsHide: true,
         env: { PATH: process.env.PATH, HOME: cwd, LANG: "C.UTF-8" }, stdio: ["pipe", "pipe", "pipe"],
       });
       const chunks: Buffer[] = [];

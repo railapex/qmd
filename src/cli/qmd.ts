@@ -593,12 +593,15 @@ async function showStatus(): Promise<void> {
   const mcpDaemonState = readMcpDaemonPidState(mcpPidPath);
   if (mcpDaemonState.status === "running") {
     console.log(`MCP:   ${c.green}running${c.reset} (PID ${mcpDaemonState.pid})`);
+  } else if (mcpDaemonState.status === "unknown") {
+    console.log(`MCP:   ${c.yellow}unverified${c.reset} (PID ${mcpDaemonState.pid} is alive, but its command line could not be read to confirm it is the qmd daemon)`);
   } else if (mcpDaemonState.status === "stale" || mcpDaemonState.status === "malformed") {
     // Cleaned up silently, but only after re-verifying inside the pidfile
     // critical section: the read above may be outdated, and a daemon that a
     // concurrent start published meanwhile must keep its file. An unreadable
-    // pidfile is never touched — it may belong to a live daemon.
-    removeStaleMcpDaemonPidfile(mcpPidPath);
+    // pidfile, or a live PID that could not be identified, is never touched —
+    // it may belong to a live daemon.
+    removeStaleMcpDaemonPidfile(mcpPidPath, { observed: mcpDaemonState });
   }
   console.log("");
 
@@ -5219,6 +5222,10 @@ if (isMain) {
           case "stopped":
             console.log(`Stopped QMD MCP server (PID ${stopped.pid}).`);
             break;
+          case "unknown":
+            console.error(`PID ${stopped.pid} is alive, but its command line could not be read to confirm it is the qmd daemon; not signalling it and keeping ${pidPath}.`);
+            exitCode = 1;
+            break;
           case "timeout":
             console.error(`PID ${stopped.pid} is still alive after SIGTERM; keeping PID file (retry 'qmd mcp stop').`);
             exitCode = 1;
@@ -5253,6 +5260,10 @@ if (isMain) {
           }
           if (existing.status === "unreadable") {
             console.error(`Cannot read PID file ${pidPath} (${existing.error}); refusing to start.`);
+            process.exit(1);
+          }
+          if (existing.status === "unknown") {
+            console.error(`PID file ${pidPath} names live PID ${existing.pid}, whose command line could not be read to confirm it is not a qmd daemon; refusing to start another.`);
             process.exit(1);
           }
 
@@ -5292,13 +5303,16 @@ if (isMain) {
           // pidfile that classifies as `not-qmd` while this daemon owns it, and
           // the live daemon would be treated as stale. Wait for the child's own
           // cmdline first; a child that died in the meantime is reported as a
-          // failure instead of being published.
+          // failure instead of being published. A child whose cmdline cannot
+          // be read is stopped too: `stop` and `status` could not identify it
+          // either, so publishing it would leave a daemon nothing can manage.
+          // Killing it is safe because this process has not reaped it, so its
+          // PID cannot have been reused.
           const readiness = await waitForDaemonChildIdentity(childPid, {
             hasExited: () => child.exitCode !== null || child.signalCode !== null,
           });
           if (readiness.status !== "running") {
-            if (readiness.status === "timeout") {
-              // Hung before exec: it can never become the daemon we promised.
+            if (readiness.status === "timeout" || readiness.status === "unknown") {
               try { child.kill("SIGKILL"); } catch { /* ignore */ }
             }
             const owner = readMcpDaemonPidState(pidPath);
@@ -5306,6 +5320,8 @@ if (isMain) {
               console.error(`Already running (PID ${owner.pid}). Run 'qmd mcp stop' first.`);
             } else if (readiness.status === "timeout") {
               console.error(`Failed to start QMD MCP server (it did not identify itself within the startup window). See log: ${logPath}`);
+            } else if (readiness.status === "unknown") {
+              console.error(`Failed to start QMD MCP server: the command line of PID ${childPid} could not be read to confirm it is the daemon, so it was stopped. See log: ${logPath}`);
             } else {
               console.error(`Failed to start QMD MCP server. See log: ${logPath}`);
             }

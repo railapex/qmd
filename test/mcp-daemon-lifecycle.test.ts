@@ -30,6 +30,7 @@ import {
   waitForDaemonChildIdentity,
   waitForDaemonPidfileOwnership,
 } from "../src/cli/mcp-pid.ts";
+import { openDatabase } from "../src/db.ts";
 
 const DEAD_PID = 999999999;
 
@@ -109,6 +110,22 @@ async function spawnFakeQmd(options: { ignoreSigterm?: boolean } = {}): Promise<
   return child;
 }
 
+/** True if the pidfile critical section can be taken right now (released at once). */
+function sectionIsFree(pidFile: string): boolean {
+  let db: ReturnType<typeof openDatabase> | undefined;
+  try {
+    db = openDatabase(mcpDaemonLockStatePath(pidFile));
+    db.exec("PRAGMA busy_timeout = 0");
+    db.exec("BEGIN EXCLUSIVE");
+    db.exec("ROLLBACK");
+    return true;
+  } catch {
+    return false;
+  } finally {
+    db?.close();
+  }
+}
+
 /** Live process that does not look like qmd — models a recycled PID. */
 async function spawnDecoy(): Promise<ChildProcess> {
   const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
@@ -172,6 +189,25 @@ describe("pidfile identity states", () => {
     expect(pidfileRecordsPid(pidFile, process.pid + 1)).toBe(false);
     expect(pidfileRecordsPid(tempPidFile("garbage"), process.pid)).toBe(false);
     expect(pidfileRecordsPid(tempPidFile(), process.pid)).toBe(false);
+  });
+});
+
+describe("unidentifiable live PID", () => {
+  test("keeps its pidfile through status cleanup, stop and start, and is never signalled", async () => {
+    // A missing, blocked or timed-out command-line probe must not read as a
+    // recycled PID: the process may be the daemon.
+    const decoy = await spawnDecoy();
+    const pidFile = tempPidFile(String(decoy.pid));
+    const unreadable = { readCmdline: () => null };
+
+    expect(readMcpDaemonPidState(pidFile, unreadable)).toEqual({ status: "unknown", pid: decoy.pid });
+    expect(removeStaleMcpDaemonPidfile(pidFile, unreadable).status).toBe("kept");
+    expect(await stopMcpDaemon(pidFile, unreadable)).toEqual({ outcome: "unknown", pid: decoy.pid });
+    expect(claimMcpDaemonPidfile(pidFile, process.pid, unreadable).claimed).toBe(false);
+
+    expect(readFileSync(pidFile, "utf-8")).toBe(String(decoy.pid));
+    expect(decoy.exitCode).toBeNull();
+    expect(() => process.kill(decoy.pid!, 0)).not.toThrow();
   });
 });
 
@@ -261,6 +297,21 @@ describe("start claim", () => {
     });
     // The live daemon keeps its file, byte for byte.
     expect(readFileSync(pidFile, "utf-8")).toBe(String(child.pid));
+  });
+
+  test("the recorded PID is inspected outside the critical section", async () => {
+    // A Windows probe starts PowerShell (0.5 s or more here): holding the
+    // section through it can exhaust a competing starter's 2 s budget.
+    const decoy = await spawnDecoy();
+    const pidFile = tempPidFile(String(decoy.pid));
+    const freeDuringProbe: boolean[] = [];
+    const readCmdline = () => {
+      freeDuringProbe.push(sectionIsFree(pidFile));
+      return "node watcher.js";
+    };
+
+    expect(claimMcpDaemonPidfile(pidFile, process.pid, { readCmdline })).toEqual({ claimed: true, replaced: "stale" });
+    expect(freeDuringProbe).toEqual([true]);
   });
 
   test("claim leaves no staging or quarantine litter behind", () => {
@@ -412,7 +463,10 @@ describe("startup gates", () => {
 
   test("child identity: a live PID that never identifies as qmd times out", async () => {
     const decoy = await spawnDecoy();
-    expect(await waitForDaemonChildIdentity(decoy.pid!, { timeoutMs: 120, pollMs: 20 })).toEqual({
+    // Probes are cut off at the deadline, and a Windows probe needs about 0.5 s,
+    // so this 120 ms window gets the decoy's command line from a stub.
+    const readCmdline = () => "node -e setTimeout(() => {}, 60000)";
+    expect(await waitForDaemonChildIdentity(decoy.pid!, { timeoutMs: 120, pollMs: 20, readCmdline })).toEqual({
       status: "timeout",
     });
     expect(decoy.exitCode).toBeNull();

@@ -38,8 +38,9 @@
  * two reclaimers each unlinking by pathname (the second removes a lock that
  * had just been acquired live). This module never creates and never takes
  * ownership from the pidfile, but it still reads it so an older qmd that is
- * embedding right now is respected: a pidfile naming a live qmd process means
- * "busy", a stale one is removed, and an empty/unparsable one — an older
+ * embedding right now is respected: a pidfile naming a live qmd process, or a
+ * live process whose command line cannot be read, means "busy", a stale one
+ * is removed, and an empty/unparsable one — an older
  * version preempted or killed between create and write — is treated as owned
  * for a short settle window before being treated as abandoned. Legacy
  * handling is advisory and fail-safe: it runs only while this process owns the
@@ -60,7 +61,7 @@
 import { readFileSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isBusyError, openDatabase, sleepSync, type Database } from "../db.js";
-import { isQmdMcpPid, parsePidfileContent } from "./mcp-pid.js";
+import { classifyProcessIdentity, looksLikeQmdCommand, parsePidfileContent } from "./mcp-pid.js";
 
 /**
  * Lock lifecycle (explicit, per handle):
@@ -117,12 +118,17 @@ export function embedLockStatePath(lockPath: string): string {
   return `${lockPath}.sqlite`;
 }
 
-/** True if `pid` still owns a live embed/qmd process (or is this process). */
+/**
+ * True if `pid` still owns a live embed/qmd process (or is this process). A
+ * live PID whose command line cannot be read counts as a holder: it may be an
+ * older qmd that is still embedding.
+ */
 export function isLiveEmbedLockHolder(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   // Same-process re-check: we obviously still hold our own lock.
   if (pid === process.pid) return true;
-  return isQmdMcpPid(pid);
+  const identity = classifyProcessIdentity(pid, { matches: looksLikeQmdCommand });
+  return identity === "running" || identity === "unknown";
 }
 
 function errCode(err: unknown): string | undefined {

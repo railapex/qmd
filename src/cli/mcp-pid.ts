@@ -10,6 +10,7 @@
  *   unreadable  exists but read failed (EACCES…) -> never signalled, never deleted
  *   malformed   contents are not a positive PID  -> stale, drop the file
  *   stale       PID dead, or alive but not qmd    -> stale, drop the file, never signal
+ *   unknown     PID alive, cmdline unreadable     -> never signalled, deleted or replaced
  *   running     PID alive and looks like qmd      -> the daemon this file describes
  *
  * Every *mutation* of a pidfile — publication by a starting daemon, stale
@@ -21,9 +22,12 @@
  * process exits or dies, so:
  *
  *  - classify-then-act transitions are atomic with respect to every other qmd
- *    process. A concurrent starter/stopper/status can neither displace a live
- *    daemon's pidfile nor resurrect (or delete) one that was just
- *    republished. The earlier protocol moved a suspicious pidfile aside and
+ *    process. The process is inspected before the section is taken (on Windows
+ *    that starts PowerShell, which can outlast a competitor's section budget),
+ *    and inside the section the transition acts only if the file still holds
+ *    the record it inspected. A concurrent starter/stopper/status can neither
+ *    displace a live daemon's pidfile nor resurrect (or delete) one that was
+ *    just republished. The earlier protocol moved a suspicious pidfile aside and
  *    linked it back, which left the name briefly absent — a window in which a
  *    concurrent `status` saw "no pidfile" and a third starter could publish
  *    into the restore path, losing track of a live daemon. There is no
@@ -65,6 +69,7 @@
 
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { win32 } from "node:path";
 import { isBusyError, openDatabase, type Database } from "../db.js";
 
 /**
@@ -95,7 +100,11 @@ const PIDFILE_SECTION_BUDGET_MS = 2_000;
  */
 export const MCP_DAEMON_EXIT_SECTION_BUDGET_MS = 0;
 /** Bounded re-decisions when a transition keeps losing to a competitor. */
-const STOP_DECISION_ATTEMPTS = 3;
+const TRANSITION_DECISION_ATTEMPTS = 3;
+/** Cap on one Windows command-line probe (a PowerShell start). */
+const WINDOWS_PROBE_TIMEOUT_MS = 5_000;
+/** Cap on one `ps` call. */
+const PS_PROBE_TIMEOUT_MS = 2_000;
 
 /** Await a single poll interval. */
 function delay(ms: number): Promise<void> {
@@ -119,12 +128,15 @@ function errorMessage(error: unknown): string {
 /**
  * Identity of a pidfile as observed on disk. `stale.pid` always carries the
  * recorded PID so callers can report it; it is never safe to signal.
+ * `unknown` is a live PID whose command line could not be read: it may be the
+ * daemon, so it is never signalled, dropped or replaced.
  */
 export type McpDaemonPidState =
   | { status: "absent" }
   | { status: "unreadable"; error: string }
   | { status: "malformed"; raw: string }
   | { status: "running"; pid: number }
+  | { status: "unknown"; pid: number }
   | { status: "stale"; pid: number; reason: "exited" | "not-qmd" };
 
 /** Result of the stop transition. Only `stopped` removes the pidfile of a live daemon. */
@@ -133,6 +145,8 @@ export type McpDaemonStopOutcome =
   | { outcome: "unreadable"; error: string }
   | { outcome: "cleaned-stale"; reason: "malformed" | "exited" | "not-qmd" }
   | { outcome: "stopped"; pid: number }
+  /** The recorded PID is alive but could not be identified: not signalled, file kept. */
+  | { outcome: "unknown"; pid: number }
   | { outcome: "unsignalable"; pid: number; error: string }
   | { outcome: "timeout"; pid: number }
   /** The pidfile kept changing, or its critical section stayed unavailable. */
@@ -150,7 +164,7 @@ export type McpDaemonStartClaim =
 export type McpDaemonStaleCleanup =
   /** Re-verified as stale/malformed inside the section, then removed. */
   | { status: "removed"; state: McpDaemonPidState }
-  /** Re-verification found something else (gone, live, unreadable): untouched. */
+  /** Re-verification found something else (gone, live, unknown, unreadable): untouched. */
   | { status: "kept"; state: McpDaemonPidState }
   /** The critical section could not be taken: nothing was touched. */
   | { status: "locked-out"; error: string };
@@ -159,7 +173,16 @@ export type McpDaemonStaleCleanup =
 export type McpDaemonSpawnReadiness =
   | { status: "running" }
   | { status: "exited" }
-  | { status: "timeout" };
+  /** Its command line was readable and never identified it as the daemon. */
+  | { status: "timeout" }
+  /** Its command line could never be read, so it could not be identified. */
+  | { status: "unknown" };
+
+/** Process inspection options; tests substitute the command-line reader. */
+export type ProcessIdentityOptions = {
+  /** Reads a live process's command line, `null` when it cannot be read. */
+  readCmdline?: (pid: number, timeoutMs?: number) => string | null;
+};
 
 /**
  * Pid/log filenames for the MCP HTTP daemon.
@@ -186,17 +209,68 @@ export function mcpDaemonLockStatePath(pidFile: string): string {
   return `${pidFile}.lock.sqlite`;
 }
 
-/** True if a process command line looks like a qmd CLI invocation. */
-export function looksLikeQmdMcpCommand(cmdline: string): boolean {
-  const s = cmdline.trim();
-  if (!s) return false;
-  // Match bare `qmd`, `qmd.ts`/`qmd.js`, or a path ending in /qmd(.ts|.js)
-  return /(?:^|[\s/\\])qmd(?:\.(?:ts|js))?(?:[\s]|$)/i.test(s);
+/** A qmd entry point: bare `qmd`, `qmd.ts`/`qmd.js`, or a path ending in one. */
+const QMD_ENTRY_ARG = /(?:^|[/\\])qmd(?:\.(?:ts|js))?$/i;
+
+/**
+ * Split a command line into arguments: whitespace separates them, and double
+ * quotes group them because Windows quotes arguments that contain spaces
+ * (`"C:\Users\Jane Doe\...\qmd.js" mcp`). `/proc` and `ps` output is unquoted,
+ * so a path with spaces splits there, but its last piece still names the file.
+ */
+function splitCommandLine(cmdline: string): string[] {
+  const args: string[] = [];
+  let arg = "";
+  let inArg = false;
+  let quoted = false;
+  for (const ch of cmdline) {
+    if (ch === '"') {
+      quoted = !quoted;
+      inArg = true;
+    } else if (!quoted && /\s/.test(ch)) {
+      if (inArg) args.push(arg);
+      arg = "";
+      inArg = false;
+    } else {
+      arg += ch;
+      inArg = true;
+    }
+  }
+  if (inArg) args.push(arg);
+  return args;
 }
 
-/** Read process cmdline (Linux /proc preferred; ps fallback for macOS). */
-export function readProcessCmdline(pid: number): string | null {
+/**
+ * True if a command line runs qmd in any role. Used for legacy embed lock
+ * holders, which older versions recorded for whatever qmd command embedded.
+ */
+export function looksLikeQmdCommand(cmdline: string): boolean {
+  return splitCommandLine(cmdline).some((arg) => QMD_ENTRY_ARG.test(arg));
+}
+
+/**
+ * True if a command line runs the qmd HTTP MCP server: a qmd entry point
+ * followed by the `mcp` subcommand and `--http`. A qmd script that is only an
+ * argument (`node watcher.js "C:\My Notes\qmd.js"`), an embed run and a stdio
+ * MCP server do not match.
+ */
+export function looksLikeQmdMcpCommand(cmdline: string): boolean {
+  const args = splitCommandLine(cmdline);
+  const entry = args.findIndex((arg) => QMD_ENTRY_ARG.test(arg));
+  if (entry < 0) return false;
+  const mcp = args.indexOf("mcp", entry + 1);
+  return mcp > entry && args.indexOf("--http", mcp + 1) > mcp;
+}
+
+/**
+ * Read process cmdline (Linux /proc preferred; ps fallback for macOS; WMI on
+ * Windows), giving up after `timeoutMs`. `null` means it could not be read.
+ */
+export function readProcessCmdline(pid: number, timeoutMs?: number): string | null {
   if (!Number.isInteger(pid) || pid <= 0) return null;
+  const deadline = Date.now() + (timeoutMs ?? Number.POSITIVE_INFINITY);
+  const budget = (cap: number) => Math.max(1, Math.min(cap, deadline - Date.now()));
+  if (process.platform === "win32") return readWindowsProcessCmdline(pid, budget(WINDOWS_PROBE_TIMEOUT_MS));
 
   const procPath = `/proc/${pid}/cmdline`;
   if (existsSync(procPath)) {
@@ -214,16 +288,49 @@ export function readProcessCmdline(pid: number): string | null {
     try {
       cmdline = execFileSync("ps", ["-p", String(pid), "-o", "args="], {
         encoding: "utf-8",
-        timeout: 2000,
+        timeout: budget(PS_PROBE_TIMEOUT_MS),
         stdio: ["ignore", "pipe", "ignore"],
       });
     } catch {
       cmdline = execFileSync("ps", ["-p", String(pid), "-o", "command="], {
         encoding: "utf-8",
-        timeout: 2000,
+        timeout: budget(PS_PROBE_TIMEOUT_MS),
         stdio: ["ignore", "pipe", "ignore"],
       });
     }
+    const trimmed = cmdline.trim();
+    return trimmed || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Windows has no /proc, and the `ps` that is usually on PATH (Git's MSYS
+ * build) rejects `-o`, so the command line comes from WMI through Windows
+ * PowerShell 5.1, which every supported Windows release ships (`wmic` is gone
+ * from current builds). `[wmi]` skips the CIM module load that
+ * `Get-CimInstance` pays, about 40% of that call's cost.
+ *
+ * PowerShell runs by absolute path: Windows looks a bare program name up in
+ * the working directory before PATH. `windowsHide` matters: the `--daemon`
+ * child is detached and has no console, so a console program it starts
+ * without it opens a new terminal window.
+ */
+function readWindowsProcessCmdline(pid: number, timeoutMs: number): string | null {
+  const systemRoot = process.env.SystemRoot ?? process.env.windir;
+  if (!systemRoot || !win32.isAbsolute(systemRoot)) return null;
+  try {
+    const cmdline = execFileSync(
+      win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `([wmi]'Win32_Process.Handle="${pid}"').CommandLine`],
+      {
+        encoding: "utf-8",
+        timeout: timeoutMs,
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+      },
+    );
     const trimmed = cmdline.trim();
     return trimmed || null;
   } catch {
@@ -241,46 +348,79 @@ export function parsePidfileContent(raw: string | null): number | null {
 }
 
 /**
- * Classify a PID against the live process table.
- * `not-qmd` covers both "alive but a different program" (recycled PID) and
- * "alive but cmdline unreadable" — neither may be signalled or treated as
- * "already running".
+ * True if Linux reports `pid` as a zombie: it has exited and waits to be
+ * reaped, and its command line is already empty.
  */
-export function classifyProcessIdentity(pid: number): "running" | "exited" | "not-qmd" {
-  if (!Number.isInteger(pid) || pid <= 0) return "exited";
-
-  let alive = false;
+function isZombieProcess(pid: number): boolean {
+  if (process.platform !== "linux") return false;
   try {
-    process.kill(pid, 0);
-    alive = true;
-  } catch (error) {
-    // EPERM: the PID exists but belongs to someone else — alive, not ours.
-    alive = (error as NodeJS.ErrnoException).code === "EPERM";
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf-8");
+    return /^[ZX]/.test(stat.slice(stat.lastIndexOf(")") + 2));
+  } catch {
+    return false;
   }
-  if (!alive) return "exited";
-
-  const cmdline = readProcessCmdline(pid);
-  if (!cmdline) return "not-qmd";
-  return looksLikeQmdMcpCommand(cmdline) ? "running" : "not-qmd";
 }
 
 /**
- * Returns true only if `pid` is alive AND its command line looks like qmd.
- * If cmdline cannot be read or does not match, returns false (treat as stale).
+ * Classify a PID against the live process table.
+ *
+ * `not-qmd` is "alive but a different program" (a recycled PID): never
+ * signalled, safe to drop. `unknown` is "alive, but its command line could not
+ * be read" (probe missing, blocked, timed out or empty): it may be the daemon,
+ * so callers never signal, drop or replace it. `matches` picks the role (the
+ * HTTP daemon by default); `probeTimeoutMs` bounds the command-line read.
+ */
+export function classifyProcessIdentity(
+  pid: number,
+  options: ProcessIdentityOptions & { matches?: (cmdline: string) => boolean; probeTimeoutMs?: number } = {},
+): "running" | "exited" | "not-qmd" | "unknown" {
+  const exited = () => !isProcessAlive(pid) || isZombieProcess(pid);
+  if (exited()) return "exited";
+  const cmdline = (options.readCmdline ?? readProcessCmdline)(pid, options.probeTimeoutMs);
+  // A process that exits during the read (a concurrent `stop`) leaves nothing to read.
+  if (!cmdline) return exited() ? "exited" : "unknown";
+  return (options.matches ?? looksLikeQmdMcpCommand)(cmdline) ? "running" : "not-qmd";
+}
+
+/**
+ * Returns true only if `pid` is alive AND its command line looks like the qmd
+ * HTTP daemon. False when the command line cannot be read, so a caller that
+ * must not act on an unidentified process uses `classifyProcessIdentity`.
  */
 export function isQmdMcpPid(pid: number): boolean {
   return classifyProcessIdentity(pid) === "running";
 }
 
 /** Classify raw pidfile contents (`null` = file does not exist). */
-export function classifyMcpDaemonPidfile(raw: string | null): McpDaemonPidState {
+export function classifyMcpDaemonPidfile(
+  raw: string | null,
+  options: ProcessIdentityOptions & { probeTimeoutMs?: number } = {},
+): McpDaemonPidState {
   if (raw === null) return { status: "absent" };
 
   const pid = parsePidfileContent(raw);
   if (pid === null) return { status: "malformed", raw };
 
-  const identity = classifyProcessIdentity(pid);
-  return identity === "running" ? { status: "running", pid } : { status: "stale", pid, reason: identity };
+  const identity = classifyProcessIdentity(pid, options);
+  if (identity === "running") return { status: "running", pid };
+  if (identity === "unknown") return { status: "unknown", pid };
+  return { status: "stale", pid, reason: identity };
+}
+
+/** Pidfile contents, read without inspecting any process. */
+type PidfileRead =
+  | { status: "absent" }
+  | { status: "unreadable"; error: string }
+  | { status: "read"; raw: string };
+
+function readPidfile(pidFile: string): PidfileRead {
+  try {
+    return { status: "read", raw: readFileSync(pidFile, "utf-8") };
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") return { status: "absent" };
+    return { status: "unreadable", error: code ?? errorMessage(error) };
+  }
 }
 
 /**
@@ -295,16 +435,25 @@ export function classifyMcpDaemonPidfile(raw: string | null): McpDaemonPidState 
  * the critical section, so a reader either sees a complete old file, a
  * complete new file, or no file.
  */
-export function readMcpDaemonPidState(pidFile: string): McpDaemonPidState {
-  let raw: string;
-  try {
-    raw = readFileSync(pidFile, "utf-8");
-  } catch (error) {
-    const code = errorCode(error);
-    if (code === "ENOENT" || code === "ENOTDIR") return { status: "absent" };
-    return { status: "unreadable", error: code ?? errorMessage(error) };
-  }
-  return classifyMcpDaemonPidfile(raw);
+export function readMcpDaemonPidState(
+  pidFile: string,
+  options: ProcessIdentityOptions & { probeTimeoutMs?: number } = {},
+): McpDaemonPidState {
+  const file = readPidfile(pidFile);
+  return file.status === "read" ? classifyMcpDaemonPidfile(file.raw, options) : file;
+}
+
+/**
+ * True if `pidFile` still holds the record `state` was classified from. A file
+ * read only, so a transition runs it inside the critical section after
+ * inspecting the process outside it.
+ */
+function pidfileStillHolds(pidFile: string, state: McpDaemonPidState): boolean {
+  const file = readPidfile(pidFile);
+  if (state.status === "absent") return file.status === "absent";
+  if (file.status !== "read") return false;
+  if (state.status === "malformed") return file.raw === state.raw;
+  return "pid" in state && parsePidfileContent(file.raw) === state.pid;
 }
 
 /**
@@ -409,13 +558,21 @@ function publishPidfileAtomic(pidFile: string, content: string): void {
   }
 }
 
+/** Error text for a critical section that could not be taken. */
+function sectionError(section: { status: "busy" } | { status: "failed"; error: string }): string {
+  return section.status === "busy" ? "another qmd process is updating the PID file" : section.error;
+}
+
 /**
  * Claim `pidFile` for the daemon `pid`.
  *
- * The decision runs entirely inside the critical section, so of two concurrent
- * starters exactly one wins and a live daemon's file is never replaced. A
- * successful claim republishes the name atomically, so a reader sees either the
- * previous owner's PID or the new one — never "no PID file".
+ * The incumbent is inspected first, then the file is republished inside the
+ * critical section only if it still holds the record that was inspected (else
+ * the claim decides again), so of two concurrent starters exactly one wins and
+ * a live daemon's file is never replaced. A successful claim republishes the
+ * name atomically, so a reader sees either the previous owner's PID or the new
+ * one — never "no PID file". A live incumbent that cannot be identified is not
+ * replaced either.
  *
  * `pid` is the daemon process the caller is about to rely on. Unless it is this
  * process (a daemon publishing itself), it must already classify as a live qmd
@@ -423,79 +580,92 @@ function publishPidfileAtomic(pidFile: string, content: string): void {
  * and the next `stop`/`status` would read it as stale and lose the daemon.
  * Starters wait for that with `waitForDaemonChildIdentity` before calling this.
  */
-export function claimMcpDaemonPidfile(pidFile: string, pid: number): McpDaemonStartClaim {
+export function claimMcpDaemonPidfile(
+  pidFile: string,
+  pid: number,
+  options: ProcessIdentityOptions = {},
+): McpDaemonStartClaim {
   if (!Number.isInteger(pid) || pid <= 0) {
     throw new Error(`invalid pid for MCP daemon pidfile claim: ${pid}`);
   }
 
   if (pid !== process.pid) {
-    const identity = classifyProcessIdentity(pid);
+    const identity = classifyProcessIdentity(pid, options);
     if (identity !== "running") {
       return {
         claimed: false,
         reason: "unclaimable",
-        error: `PID ${pid} is not an identifiable live qmd process (${identity})`,
+        error: identity === "unknown"
+          ? `the command line of PID ${pid} could not be read to verify it is qmd`
+          : `PID ${pid} is not an identifiable live qmd process (${identity})`,
       };
     }
   }
 
-  const section = runInPidfileSection(pidFile, PIDFILE_SECTION_BUDGET_MS, (): McpDaemonStartClaim => {
-    const state = readMcpDaemonPidState(pidFile);
+  for (let attempt = 0; attempt < TRANSITION_DECISION_ATTEMPTS; attempt++) {
+    const state = readMcpDaemonPidState(pidFile, options);
     if (state.status === "running") {
       return { claimed: false, reason: "running", runningPid: state.pid };
+    }
+    if (state.status === "unknown") {
+      return {
+        claimed: false,
+        reason: "unclaimable",
+        error: `the PID file names live PID ${state.pid}, whose command line could not be read to verify it is not a qmd daemon`,
+      };
     }
     if (state.status === "unreadable") {
       // Cannot inspect what we would be replacing: fail safe, never steal it.
       return { claimed: false, reason: "unclaimable", error: `PID file is unreadable (${state.error})` };
     }
 
-    publishPidfileAtomic(pidFile, String(pid));
-    return { claimed: true, replaced: state.status === "absent" ? null : state.status };
-  });
+    const section = runInPidfileSection(pidFile, PIDFILE_SECTION_BUDGET_MS, () => {
+      if (!pidfileStillHolds(pidFile, state)) return false;
+      publishPidfileAtomic(pidFile, String(pid));
+      return true;
+    });
+    if (section.status !== "ran") return { claimed: false, reason: "unclaimable", error: sectionError(section) };
+    if (section.value) return { claimed: true, replaced: state.status === "absent" ? null : state.status };
+  }
 
-  if (section.status === "ran") return section.value;
-  return {
-    claimed: false,
-    reason: "unclaimable",
-    error: section.status === "busy"
-      ? "another qmd process is updating the PID file"
-      : section.error,
-  };
+  return { claimed: false, reason: "unclaimable", error: "the PID file kept changing while claiming it" };
 }
 
 /**
- * Remove `pidFile` if, re-verified inside the critical section, it still
- * describes no live daemon.
+ * Remove `pidFile` if it describes no live daemon and, re-checked inside the
+ * critical section, still holds the record that was classified.
  *
- * This is the only way stale state is dropped: the caller's earlier read is
- * only a hint. A daemon that a concurrent start published in the meantime is
- * `kept` untouched, which is what makes a racing `status`/`stop`/`start`
- * combination harmless. Callers pass an unreadable file through untouched, as
- * it may describe a daemon we cannot inspect.
+ * This is the only way stale state is dropped. `observed` is the caller's own
+ * `readMcpDaemonPidState` result, which saves a second process inspection;
+ * without it the file is classified here, before the section is taken. A
+ * daemon that a concurrent start published in the meantime is `kept`
+ * untouched, which is what makes a racing `status`/`stop`/`start` combination
+ * harmless. Unreadable files and unidentified live PIDs are kept too, as they
+ * may describe a daemon we cannot inspect.
  */
-export function removeStaleMcpDaemonPidfile(pidFile: string): McpDaemonStaleCleanup {
-  const section = runInPidfileSection(pidFile, PIDFILE_SECTION_BUDGET_MS, (): McpDaemonStaleCleanup => {
-    const state = readMcpDaemonPidState(pidFile);
-    if (state.status !== "stale" && state.status !== "malformed") {
-      return { status: "kept", state };
-    }
+export function removeStaleMcpDaemonPidfile(
+  pidFile: string,
+  options: ProcessIdentityOptions & { observed?: McpDaemonPidState } = {},
+): McpDaemonStaleCleanup {
+  const state = options.observed ?? readMcpDaemonPidState(pidFile, options);
+  if (state.status !== "stale" && state.status !== "malformed") return { status: "kept", state };
+
+  const section = runInPidfileSection(pidFile, PIDFILE_SECTION_BUDGET_MS, (): PidfileRead | "removed" => {
+    if (!pidfileStillHolds(pidFile, state)) return readPidfile(pidFile);
     try {
       unlinkSync(pidFile);
     } catch (error) {
-      const code = errorCode(error);
       // ENOENT: a competitor already dropped it — the postcondition holds.
-      if (code !== "ENOENT") return { status: "kept", state };
+      if (errorCode(error) !== "ENOENT") return readPidfile(pidFile);
     }
-    return { status: "removed", state };
+    return "removed";
   });
 
-  if (section.status === "ran") return section.value;
-  return {
-    status: "locked-out",
-    error: section.status === "busy"
-      ? "another qmd process is updating the PID file"
-      : section.error,
-  };
+  if (section.status !== "ran") return { status: "locked-out", error: sectionError(section) };
+  if (section.value === "removed") return { status: "removed", state };
+  // Changed under us: report what the file holds now, inspected outside the section.
+  const now = section.value;
+  return { status: "kept", state: now.status === "read" ? classifyMcpDaemonPidfile(now.raw, options) : now };
 }
 
 /**
@@ -539,31 +709,40 @@ export function removeMcpDaemonPidfileIfRecords(
  * Wait until the freshly spawned daemon `pid` identifies itself as qmd.
  *
  * `spawn()` returns before the child execs. Until it does, its command line is
- * the parent's or empty, so the PID classifies as `not-qmd` — the exact window
- * in which a published pidfile would look stale to a competitor. Starters wait
- * here first and publish only afterwards.
+ * the parent's or empty, so the PID classifies as `not-qmd` or `unknown` — the
+ * exact window in which a published pidfile would look stale to a competitor.
+ * Starters wait here first and publish only afterwards.
  *
  * `hasExited` lets the caller surface a child that died before exec (failed
  * exec, or a bind error) as `exited` rather than burning the whole timeout.
+ * Each probe is bounded by the time left, so a slow one cannot overrun the
+ * deadline. `unknown` means no probe in the window could read the command line.
  */
 export async function waitForDaemonChildIdentity(
   pid: number,
-  options: { timeoutMs?: number; pollMs?: number; hasExited?: () => boolean } = {},
+  options: ProcessIdentityOptions & { timeoutMs?: number; pollMs?: number; hasExited?: () => boolean } = {},
 ): Promise<McpDaemonSpawnReadiness> {
   const timeoutMs = options.timeoutMs ?? MCP_DAEMON_SPAWN_IDENTITY_TIMEOUT_MS;
   const pollMs = options.pollMs ?? MCP_DAEMON_SPAWN_IDENTITY_POLL_MS;
   const hasExited = options.hasExited ?? (() => false);
   const deadline = Date.now() + timeoutMs;
+  let inspected = false;
 
   for (;;) {
-    if (classifyProcessIdentity(pid) === "running") {
+    const identity = classifyProcessIdentity(pid, {
+      readCmdline: options.readCmdline,
+      probeTimeoutMs: Math.max(1, deadline - Date.now()),
+    });
+    if (identity === "running") {
       // A child that died right after exec leaves a zombie whose cmdline is
       // already gone; re-check so "running" is never reported for a corpse.
       return hasExited() ? { status: "exited" } : { status: "running" };
     }
+    if (identity !== "unknown") inspected = true;
     if (hasExited()) return { status: "exited" };
-    if (Date.now() >= deadline) return { status: "timeout" };
-    await delay(pollMs);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return inspected ? { status: "timeout" } : { status: "unknown" };
+    await delay(Math.min(pollMs, remaining));
   }
 }
 
@@ -580,7 +759,7 @@ export async function waitForDaemonChildIdentity(
 export async function waitForDaemonPidfileOwnership(
   pidFile: string,
   pid: number,
-  options: { timeoutMs?: number; pollMs?: number } = {},
+  options: ProcessIdentityOptions & { timeoutMs?: number; pollMs?: number } = {},
 ): Promise<"owned" | "taken" | "timeout"> {
   const timeoutMs = options.timeoutMs ?? MCP_DAEMON_SPAWN_IDENTITY_TIMEOUT_MS;
   const pollMs = options.pollMs ?? MCP_DAEMON_SPAWN_IDENTITY_POLL_MS;
@@ -589,14 +768,19 @@ export async function waitForDaemonPidfileOwnership(
   for (;;) {
     // Ownership is decided by the recorded PID, not by the daemon's own
     // command line: a process must not depend on being able to re-inspect
-    // itself. Only *another* live daemon makes the file unavailable — a stale
-    // or malformed file is mid-transition (the starter is about to replace it),
-    // so it is neither ours nor somebody else's yet.
+    // itself. Only *another* live daemon, or a live PID nobody can identify
+    // (never replaced, so never ours), makes the file unavailable — a stale or
+    // malformed file is mid-transition (the starter is about to replace it), so
+    // it is neither ours nor somebody else's yet.
     if (pidfileRecordsPid(pidFile, pid)) return "owned";
-    const state = readMcpDaemonPidState(pidFile);
-    if (state.status === "running") return "taken";
-    if (Date.now() >= deadline) return "timeout";
-    await delay(pollMs);
+    const state = readMcpDaemonPidState(pidFile, {
+      readCmdline: options.readCmdline,
+      probeTimeoutMs: Math.max(1, deadline - Date.now()),
+    });
+    if (state.status === "running" || state.status === "unknown") return "taken";
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return "timeout";
+    await delay(Math.min(pollMs, remaining));
   }
 }
 
@@ -606,6 +790,7 @@ async function stopRunningDaemon(
   pid: number,
   timeoutMs: number,
   pollMs: number,
+  options: ProcessIdentityOptions,
 ): Promise<McpDaemonStopOutcome> {
   try {
     process.kill(pid, "SIGTERM");
@@ -613,7 +798,7 @@ async function stopRunningDaemon(
     const code = errorCode(error);
     if (code === "ESRCH") {
       // It exited between classification and signal: the file is now stale.
-      removeStaleMcpDaemonPidfile(pidFile);
+      removeStaleMcpDaemonPidfile(pidFile, { ...options, observed: { status: "stale", pid, reason: "exited" } });
       return { outcome: "cleaned-stale", reason: "exited" };
     }
     // EPERM and friends: the daemon may still be running, so keep tracking it.
@@ -623,14 +808,20 @@ async function stopRunningDaemon(
   // Deliberately *outside* the critical section: the daemon's own exit handler
   // takes that section to unlink its pidfile, so holding it while waiting for
   // the PID to disappear would deadlock the daemon's exit against this wait
-  // (and vice versa). The identity re-check matters in containers: an
-  // exited-but-unreaped child is a zombie with an empty cmdline, and a plain
-  // liveness probe would burn the whole timeout on it instead of reporting
-  // "stopped".
+  // (and vice versa). An exited-but-unreaped child (a zombie, common in
+  // containers) classifies as exited, so it does not burn the whole timeout.
+  // `unknown` keeps waiting: an unreadable command line does not show the
+  // daemon is gone, and "stopped" removes its pidfile.
   const deadline = Date.now() + timeoutMs;
-  while (isProcessAlive(pid) && isQmdMcpPid(pid)) {
-    if (Date.now() >= deadline) return { outcome: "timeout", pid };
-    await delay(pollMs);
+  for (;;) {
+    const identity = classifyProcessIdentity(pid, {
+      readCmdline: options.readCmdline,
+      probeTimeoutMs: Math.max(1, deadline - Date.now()),
+    });
+    if (identity === "exited" || identity === "not-qmd") break;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return { outcome: "timeout", pid };
+    await delay(Math.min(pollMs, remaining));
   }
 
   // Idempotent: the daemon usually unlinked its own file already, and the
@@ -643,36 +834,40 @@ async function stopRunningDaemon(
  * Stop the daemon described by `pidFile`.
  *
  * Only `running` is signalled. Absent/malformed/stale files are dropped
- * without touching any process; `unreadable` files are left exactly as they
- * are (they may describe a live daemon we cannot inspect). A live daemon keeps
- * its pidfile until its PID is actually gone, so a daemon that ignores SIGTERM
- * is not orphaned as untracked: the caller sees `timeout` and can retry.
+ * without touching any process; `unreadable` files and live PIDs whose
+ * command line cannot be read (`unknown`) are left exactly as they are (they
+ * may describe a live daemon we cannot inspect). A live daemon keeps its
+ * pidfile until its PID is actually gone, so a daemon that ignores SIGTERM is
+ * not orphaned as untracked: the caller sees `timeout` and can retry.
  *
- * Each decision is taken under the critical section and re-verified there, so
- * a stale file can only be dropped if it is *still* stale at that moment; if a
- * concurrent start republished the file, this loop decides again with the new
- * content (and stops that daemon) instead of deleting its file.
+ * A stale file is dropped only if, re-checked under the critical section, it
+ * still holds the record that was classified; if a concurrent start
+ * republished the file, this loop decides again with the new content (and
+ * stops that daemon) instead of deleting its file.
  */
 export async function stopMcpDaemon(
   pidFile: string,
-  options: { timeoutMs?: number; pollMs?: number } = {},
+  options: ProcessIdentityOptions & { timeoutMs?: number; pollMs?: number } = {},
 ): Promise<McpDaemonStopOutcome> {
   const timeoutMs = options.timeoutMs ?? MCP_DAEMON_STOP_TIMEOUT_MS;
   const pollMs = options.pollMs ?? MCP_DAEMON_STOP_POLL_MS;
+  const identity: ProcessIdentityOptions = { readCmdline: options.readCmdline };
 
-  for (let attempt = 0; attempt < STOP_DECISION_ATTEMPTS; attempt++) {
-    const state = readMcpDaemonPidState(pidFile);
+  for (let attempt = 0; attempt < TRANSITION_DECISION_ATTEMPTS; attempt++) {
+    const state = readMcpDaemonPidState(pidFile, identity);
     switch (state.status) {
       case "absent":
         return { outcome: "not-running" };
       case "unreadable":
         // Fail safe: no signal, no unlink — the file may name a live daemon.
         return { outcome: "unreadable", error: state.error };
+      case "unknown":
+        return { outcome: "unknown", pid: state.pid };
       case "running":
-        return stopRunningDaemon(pidFile, state.pid, timeoutMs, pollMs);
+        return stopRunningDaemon(pidFile, state.pid, timeoutMs, pollMs, identity);
       case "malformed":
       case "stale": {
-        const cleanup = removeStaleMcpDaemonPidfile(pidFile);
+        const cleanup = removeStaleMcpDaemonPidfile(pidFile, { ...identity, observed: state });
         if (cleanup.status === "removed") {
           const reason = cleanup.state.status === "stale" ? cleanup.state.reason : "malformed";
           return { outcome: "cleaned-stale", reason };

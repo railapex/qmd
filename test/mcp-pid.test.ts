@@ -3,7 +3,13 @@
  */
 
 import { describe, test, expect } from "vitest";
-import { looksLikeQmdMcpCommand, isQmdMcpPid, mcpDaemonLockStatePath, mcpDaemonStateFiles } from "../src/cli/mcp-pid.ts";
+import {
+  looksLikeQmdCommand,
+  looksLikeQmdMcpCommand,
+  isQmdMcpPid,
+  mcpDaemonLockStatePath,
+  mcpDaemonStateFiles,
+} from "../src/cli/mcp-pid.ts";
 
 describe("looksLikeQmdMcpCommand", () => {
   test("matches bare qmd and common CLI script paths", () => {
@@ -12,6 +18,26 @@ describe("looksLikeQmdMcpCommand", () => {
     expect(looksLikeQmdMcpCommand("node /home/me/qmd/src/cli/qmd.ts mcp --http")).toBe(true);
     expect(looksLikeQmdMcpCommand("node /home/me/qmd/dist/cli/qmd.js mcp --http")).toBe(true);
     expect(looksLikeQmdMcpCommand("tsx src/cli/qmd.ts mcp --http --daemon")).toBe(true);
+  });
+
+  test("matches Windows command lines, where paths with spaces are quoted", () => {
+    expect(looksLikeQmdMcpCommand(
+      String.raw`"C:\Program Files\nodejs\node.exe" D:\src\qmd\dist\cli\qmd.js mcp --http --port 8181`,
+    )).toBe(true);
+    expect(looksLikeQmdMcpCommand(
+      String.raw`"C:\Program Files\nodejs\node.exe" "C:\Users\Jane Doe\AppData\Roaming\npm\node_modules\@tobilu\qmd\dist\cli\qmd.js" mcp --http --port 8181`,
+    )).toBe(true);
+    expect(looksLikeQmdMcpCommand(String.raw`"C:\Program Files\nodejs\node.exe" "C:\Users\Jane Doe\server.js"`)).toBe(false);
+  });
+
+  test("matches only a qmd entry point running the HTTP server", () => {
+    // A qmd script passed as data to another program is not the daemon.
+    expect(looksLikeQmdMcpCommand(String.raw`"C:\Program Files\nodejs\node.exe" watcher.js "C:\My Notes\qmd.js"`)).toBe(false);
+    // Neither is qmd in another role, which the embed lock still counts as qmd.
+    expect(looksLikeQmdMcpCommand("node /opt/qmd/dist/cli/qmd.js embed")).toBe(false);
+    expect(looksLikeQmdMcpCommand("node /opt/qmd/dist/cli/qmd.js mcp")).toBe(false);
+    expect(looksLikeQmdCommand("node /opt/qmd/dist/cli/qmd.js embed")).toBe(true);
+    expect(looksLikeQmdMcpCommand("node /opt/qmd/dist/cli/qmd.js --index work mcp --http --port 8181")).toBe(true);
   });
 
   test("rejects empty / whitespace and unrelated processes", () => {

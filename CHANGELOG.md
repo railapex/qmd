@@ -5,6 +5,8 @@
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
+- Make `qmd mcp --http --daemon`, `qmd mcp stop` and the daemon line of `qmd status` work on Windows. The daemon's identity check read process command lines only from `/proc` or `ps -o`, which Windows lacks, so every start failed with "did not identify itself"; it now reads them through WMI and accepts quoted paths with spaces. That probe and command processors start with `windowsHide`, so a daemon or host without a console no longer opens a terminal window for each one.
+- Stop treating a live PID whose command line cannot be read as a stale daemon. `qmd status`, `qmd mcp stop` and `qmd mcp --http --daemon` now keep its PID file, never signal it, and say why; a legacy `.qmd-embed.lock` naming such a PID still counts as busy. The daemon identity check also requires a qmd entry point running `mcp --http`, so a qmd script passed as an argument to another program, or a `qmd embed` process, no longer counts as the daemon.
 
 ## [2.9.0] - 2026-11-17
 
