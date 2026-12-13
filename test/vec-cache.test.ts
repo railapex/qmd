@@ -20,7 +20,9 @@ import {
   prepareCachedVecIndex,
   readVecSnapshot,
   releaseVecCache,
+  resolveVecCacheMaxBytes,
   snapshotsEqual,
+  VEC_CACHE_MAX_BYTES,
   VEC_CACHE_MIN_VECTORS,
 } from "../src/vec-cache.js";
 
@@ -546,6 +548,45 @@ describe("vec-cache exact parity and invalidation", () => {
       terminateSpy.mockRestore();
       reader.close();
       writer.close();
+    }
+  });
+});
+
+describe("vec-cache ceiling", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  test("QMD_VEC_CACHE_MAX_BYTES below the table's size keeps the scan on sqlite-vec", () => {
+    const store = createStore(makeTempDb());
+    try {
+      const now = new Date().toISOString();
+      store.ensureVecTable(4);
+      seedBackgroundDocs(store, "local-test-embed", now, VEC_CACHE_MIN_VECTORS + 1);
+
+      // Room for VEC_CACHE_MIN_VECTORS four-dimension float32 rows: one short of the table.
+      vi.stubEnv("QMD_VEC_CACHE_MAX_BYTES", String(VEC_CACHE_MIN_VECTORS * 4 * 4));
+      expect(prepareCachedVecIndex(store.db, 4, { forceWarm: true })).toBeNull();
+
+      releaseVecCache(store.db);
+      vi.stubEnv("QMD_VEC_CACHE_MAX_BYTES", String((VEC_CACHE_MIN_VECTORS + 1) * 4 * 4));
+      expect(prepareCachedVecIndex(store.db, 4, { forceWarm: true })).not.toBeNull();
+    } finally {
+      releaseVecCache(store.db);
+      store.close();
+    }
+  });
+
+  test("an invalid QMD_VEC_CACHE_MAX_BYTES warns once and keeps the default", () => {
+    const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      expect(resolveVecCacheMaxBytes("1GiB")).toBe(VEC_CACHE_MAX_BYTES);
+      expect(resolveVecCacheMaxBytes("1GiB")).toBe(VEC_CACHE_MAX_BYTES);
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(resolveVecCacheMaxBytes(" 1073741824 ")).toBe(1073741824);
+      expect(resolveVecCacheMaxBytes(undefined)).toBe(VEC_CACHE_MAX_BYTES);
+    } finally {
+      write.mockRestore();
     }
   });
 });

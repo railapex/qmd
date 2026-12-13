@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- `QMD_VEC_CACHE_MAX_BYTES` (bytes) sets the in-memory vector cache's ceiling,
+  512 MiB by default; an index whose vectors need more keeps using sqlite-vec.
+  `0` turns the cache off, and an invalid value warns and keeps the default.
+
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.

@@ -7,9 +7,9 @@
  * collection-grouped SharedArrayBuffer scanned in parallel by unref'd worker
  * threads. Snapshots and matrix builds execute atomically inside one SQLite
  * read transaction, worker pools are owned per PackedVecIndex snapshot, memory
- * is capped at 512 MiB (streaming chunks during pack to avoid 2x RAM spikes),
- * and any invalidation, mismatch, or worker exit falls back safely without
- * hanging in-flight scans.
+ * is capped at QMD_VEC_CACHE_MAX_BYTES (default 512 MiB; streaming chunks
+ * during pack to avoid 2x RAM spikes), and any invalidation, mismatch, or
+ * worker exit falls back safely without hanging in-flight scans.
  */
 
 import { availableParallelism } from "node:os";
@@ -17,8 +17,27 @@ import { Worker } from "node:worker_threads";
 import type { Database } from "./db.js";
 import { VEC_ROWS_TABLE, vecLayout } from "./vec-layout.js";
 
-/** Maximum packed matrix size (512 MiB); larger indexes stay on sqlite-vec. */
+/** Default maximum packed matrix size (512 MiB); larger indexes stay on sqlite-vec. */
 export const VEC_CACHE_MAX_BYTES = 512 * 1024 * 1024;
+
+let warnedMaxBytes: string | undefined;
+
+/**
+ * Packed matrix ceiling in bytes from `QMD_VEC_CACHE_MAX_BYTES`, or the 512 MiB
+ * default when unset or invalid. 0 turns the cache off.
+ */
+export function resolveVecCacheMaxBytes(raw: string | undefined): number {
+  const normalized = raw?.trim() ?? "";
+  if (!normalized) return VEC_CACHE_MAX_BYTES;
+  const parsed = Number(normalized);
+  if (Number.isSafeInteger(parsed) && parsed >= 0) return parsed;
+  // Each cache rebuild resolves this, so warn once per value rather than per build.
+  if (warnedMaxBytes !== raw) {
+    warnedMaxBytes = raw;
+    process.stderr.write(`QMD Warning: invalid QMD_VEC_CACHE_MAX_BYTES="${raw}", using the default of ${VEC_CACHE_MAX_BYTES} bytes.\n`);
+  }
+  return VEC_CACHE_MAX_BYTES;
+}
 /** Below this size sqlite-vec already scans in <1 ms, so caching adds no benefit. */
 export const VEC_CACHE_MIN_VECTORS = 512;
 /** Vector count threshold above which scans fan out across worker threads. */
@@ -825,7 +844,7 @@ export function prepareCachedVecIndex(
       }
 
       const dim = layout.dimensions;
-      const maxAllowedRows = Math.floor(VEC_CACHE_MAX_BYTES / (dim * 4));
+      const maxAllowedRows = Math.floor(resolveVecCacheMaxBytes(process.env.QMD_VEC_CACHE_MAX_BYTES) / (dim * 4));
       if (maxAllowedRows < VEC_CACHE_MIN_VECTORS) {
         if (state.index) {
           disposeIndex(state.index);
@@ -840,7 +859,7 @@ export function prepareCachedVecIndex(
 
       if (!hasRowAtOffset(VEC_CACHE_MIN_VECTORS - 1)) {
         // Drop any previously cached matrix and workers once deletions shrink
-        // the table below threshold instead of retaining up to 512 MiB.
+        // the table below threshold instead of retaining up to the ceiling.
         if (state.index) {
           disposeIndex(state.index);
           state.index = null;

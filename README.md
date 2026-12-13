@@ -1558,6 +1558,7 @@ llm_cache              -- Cached LLM responses (query expansion, rerank scores)
 | `QMD_LLAMA_GPU` | `auto` | Force llama.cpp GPU backend (`metal`, `vulkan`, `cuda`) or disable GPU with `false` |
 | `QMD_FORCE_CPU` | unset | Set to `1`/`true` to force CPU mode before any CUDA/Vulkan/Metal probing. Equivalent CLI flag: `--no-gpu`. |
 | `QMD_EMBED_PARALLELISM` | automatic | Override embedding/reranking context parallelism (1-8). Windows CUDA defaults to `1` because parallel CUDA contexts can crash with `ggml-cuda.cu:98`; use Vulkan or raise this only if your driver is stable. |
+| `QMD_VEC_CACHE_MAX_BYTES` | `536870912` (512 MiB) | Largest in-memory vector cache, in bytes, for repeated vector searches on one connection (MCP server, SDK). Indexes whose vectors need more (rows x dimensions x 4 bytes) use sqlite-vec instead. `0` turns the cache off; an invalid value warns and keeps the default. |
 
 ## How It Works
 
