@@ -2,7 +2,7 @@
  * db.test.ts - openDatabase configuration
  */
 
-import { describe, test, expect, afterEach } from "vitest";
+import { describe, test, expect, afterEach, vi } from "vitest";
 import { openDatabase } from "../src/db.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -123,6 +123,58 @@ describe("openDatabase", () => {
       }
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("openDatabase mmap_size", () => {
+  const originalEnv = process.env.QMD_SQLITE_MMAP_SIZE;
+  afterEach(() => {
+    if (originalEnv === undefined) delete process.env.QMD_SQLITE_MMAP_SIZE;
+    else process.env.QMD_SQLITE_MMAP_SIZE = originalEnv;
+  });
+
+  // An in-memory database has no file to map and reports no mmap_size row.
+  async function mmapSizeOfNewConnection(): Promise<number> {
+    const dir = await mkdtemp(join(tmpdir(), "qmd-mmap-"));
+    try {
+      const db = openDatabase(join(dir, "mmap.sqlite"));
+      const stmt = db.prepare("PRAGMA mmap_size");
+      try {
+        const row = stmt.get() as Record<string, number>;
+        return Number(Object.values(row)[0]);
+      } finally {
+        // bun:sqlite keeps the file open after close() until its statements are finalized.
+        (stmt as { finalize?: () => void }).finalize?.();
+        db.close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("QMD_SQLITE_MMAP_SIZE opts into memory-mapped I/O; unset leaves it off", async () => {
+    delete process.env.QMD_SQLITE_MMAP_SIZE;
+    expect(await mmapSizeOfNewConnection()).toBe(0);
+    process.env.QMD_SQLITE_MMAP_SIZE = "268435456";
+    expect(await mmapSizeOfNewConnection()).toBe(268_435_456);
+  });
+
+  test("ignores an invalid QMD_SQLITE_MMAP_SIZE and warns once per value", async () => {
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    try {
+      process.env.QMD_SQLITE_MMAP_SIZE = "4GB";
+      expect(await mmapSizeOfNewConnection()).toBe(0);
+      expect(await mmapSizeOfNewConnection()).toBe(0);
+      process.env.QMD_SQLITE_MMAP_SIZE = "-1";
+      expect(await mmapSizeOfNewConnection()).toBe(0);
+      const warnings = stderrSpy.mock.calls.map(call => String(call[0])).filter(text => text.includes("QMD_SQLITE_MMAP_SIZE"));
+      expect(warnings).toEqual([
+        'QMD Warning: invalid QMD_SQLITE_MMAP_SIZE="4GB", leaving memory-mapped I/O off.\n',
+        'QMD Warning: invalid QMD_SQLITE_MMAP_SIZE="-1", leaving memory-mapped I/O off.\n',
+      ]);
+    } finally {
+      stderrSpy.mockRestore();
     }
   });
 });

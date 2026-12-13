@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `QMD_SQLITE_MMAP_SIZE` (bytes) opts into SQLite memory-mapped reads
+  (`PRAGMA mmap_size`) on every connection. Vector search scans every stored
+  vector; on a 2 GB index a full scan took a median 325 ms instead of 1,150 ms.
+  Off by default. SQLite caps the value (2,147,418,112 bytes in its default
+  builds), and on Windows another process's VACUUM cannot shrink a mapped file;
+  see "Memory-mapped reads" in the README.
+
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
